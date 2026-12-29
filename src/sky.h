@@ -3,6 +3,7 @@
 // sky_scattering): S. Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique", 2020.
 #pragma once
 #include <future>
+#include <chrono>
 #include <map>
 #include <string>
 #include <vector>
@@ -39,6 +40,9 @@ public:
     // place: where the camera is. The game's modules change some settings with the hour, the weather's own numbers, the height and
     // masks laid over the map (over a city the air is dirtier and the night brighter); those are followed on a thread
     bool Update(float hour, int weather, int mod0 = -1, int mod1 = -1, const float* place = nullptr);
+    void RotateLight(float azimuth, float elevation);
+    void ResetLight() { lightAz_=lightEl_=0; lastLightMove_={}; }
+    bool HasLightOverride() const { return lightAz_!=0 || lightEl_!=0; }
     float Setting(const char* field, float def) const;      // a setting only the modifiers in force have
     float Get(const char* field, float def) const { auto it = now_.find(field); return it == now_.end() ? def : it->second; }
     const float* iceLight() const { return r_.ice; }          // ... at 8 km
@@ -61,7 +65,7 @@ private:
     float hour_ = -1; int weather_ = -1; size_t loaded_ = 0, used_ = 0;
     using Values = std::map<std::string, float>;
     struct Result { Consts c = {}; std::vector<float> pic; float light[3] = {0.45f, 0.3f, 0.84f}, high[3] = {}, ice[3] = {}, up[3] = {}, exposure = 1, ms = 0; } r_;
-    static Result Make(const Values& v, float hour, int threads);
+    static Result Make(const Values& v, float hour, int threads, float az=0, float el=0);
     // a timecycle module: rows of values along its first axis; the other axes choose between the rows
     struct Module { struct Axis { std::string by; float lo = 0, hi = 1; }; std::vector<Axis> axes; std::vector<float> t; std::vector<std::vector<float>> alpha; std::map<std::string, std::vector<std::vector<float>>> v; };
     struct Mask { std::string name; int w = 0, h = 0; float low[4], high[4], box[4], outside[4]; std::vector<uint8_t> px; };      // box: from x, y, to x, y; the picture's top is north
@@ -69,4 +73,8 @@ private:
     float By(const std::string& what) const;                // a module's axis now: 0 to 1
     Values Settle() const;                                   // every setting now
     float place_[3] = {}; Values now_, made_; std::future<Result> job_;
+    float lightAz_=0,lightEl_=0,observedAz_=0,observedEl_=0;
+
+    unsigned requested_=0,started_=0;
+    std::chrono::steady_clock::time_point lastLightMove_{};
 };

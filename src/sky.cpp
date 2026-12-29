@@ -149,7 +149,7 @@ void Sky::Load(const json::Value& v) {
         names_.push_back(w["name"].str()); data_.push_back(std::move(d));
     }
     auto floats = [](const json::Value& a, float* o, int n) { for (int i = 0; i < n; i++) o[i] = (float)a[i].num(); };
-    if (job_.valid()) job_.wait(); vars_.clear(); modules_.clear(); masks_.clear();
+    if (job_.valid()) job_.wait(); hour_ = -1; vars_.clear(); modules_.clear(); masks_.clear();
     for (auto& w : v["weathers"].arr) { Values x; for (auto& [k, n] : w["vars"].obj) x[k] = (float)n.num(); vars_.push_back(std::move(x)); }
     if (vars_.size() != data_.size()) vars_.assign(data_.size(), {});
     for (auto& m : v["modules"].arr) {
@@ -227,20 +227,75 @@ void Sky::Studio(Consts& c) {
     c.sun[3] = 1; c.cloud[3] = 1;
 }
 
+void Sky::RotateLight(float azimuth, float elevation) {
+    if(azimuth==0 && elevation==0) return;
+    lastLightMove_=std::chrono::steady_clock::now();
+    lightAz_=remainderf(lightAz_+azimuth,2*kPi);
+    // Clamp the actual sun elevation, so reversing at the pole responds immediately.
+    const V3 base=SunAt(hour_>=0 ? hour_ : 10.f);
+    const float baseEl=asinf(std::clamp(base.z,-1.f,1.f));
+    constexpr float limit=kPi/2-0.01f;
+    lightEl_=std::clamp(lightEl_+elevation,-limit-baseEl,limit-baseEl);
+}
 bool Sky::Update(float hour, int weather, int mod0, int mod1, const float* place) {
-    const bool same = hour == hour_ && weather == weather_ && loaded_ == used_ && mod0 == mod_[0] && mod1 == mod_[1];
-    mod_[0] = mod0; mod_[1] = mod1; hour_ = hour; weather_ = weather; used_ = loaded_; if (place) memcpy(place_, place, 12);
-    now_ = Settle(); bool fresh = false;
-    if (!same) { if (job_.valid()) job_.get(); r_ = Make(now_, hour, 11); made_ = now_; fresh = true; }
-    else if (job_.valid()) { if (job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { r_ = job_.get(); fresh = true; } }
-    else {
-        bool moved = false; for (auto& [k, x] : now_) if (k.compare(0, 22, "local_atmosphere_cloud") && k.compare(0, 32, "local_atmosphere_light_pollution") && k.find("cirrus") == std::string::npos) { const float was = made_[k]; moved |= fabsf(x - was) > 0.02f * std::max(fabsf(was), 1e-6f); }
-        if (moved) { made_ = now_; job_ = std::async(std::launch::async, [v = now_, hour] { return Make(v, hour, 2); }); }
+    const bool initial = hour_ < 0;
+    const bool changed = hour != hour_ || weather != weather_ || loaded_ != used_ ||
+        mod0 != mod_[0] || mod1 != mod_[1] || lightAz_ != observedAz_ || lightEl_ != observedEl_;
+    mod_[0] = mod0; mod_[1] = mod1; hour_ = hour; weather_ = weather; used_ = loaded_;
+    if (place) memcpy(place_, place, 12);
+    now_ = Settle();
+    bool fresh = false;
+    if (initial) {
+        if (job_.valid()) job_.wait();
+        if (job_.valid()) job_.get();
+        r_ = Make(now_, hour, 11, lightAz_, lightEl_);
+        made_ = now_; observedAz_ = lightAz_; observedEl_ = lightEl_;
+        requested_ = started_ = 0;
+        fresh = true;
+    } else {
+        if (changed) {
+            ++requested_; observedAz_ = lightAz_; observedEl_ = lightEl_;
+        }
+        const bool preview = lastLightMove_ != std::chrono::steady_clock::time_point{} &&
+            std::chrono::steady_clock::now()-lastLightMove_ < std::chrono::milliseconds(180);
+        if (job_.valid() && job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            Result result=job_.get();
+            // Never replace the current direction with an obsolete atmosphere.
+            if(started_==requested_ && !preview) { r_=std::move(result); fresh=true; }
+            else if(started_==requested_) --started_;
+        }
+        if(preview) {
+            // Direction and shadow inputs respond each frame. The expensive
+            // atmosphere picture and exposure stay at the last completed sample.
+            V3 sun=SunAt(hour);
+            const float az=atan2f(sun.y,sun.x)+lightAz_;
+            const float el=std::clamp(asinf(std::clamp(sun.z,-1.f,1.f))+lightEl_,-kPi/2,kPi/2);
+            sun={cosf(el)*cosf(az),cosf(el)*sinf(az),sinf(el)};
+            const float v[3]={sun.x,sun.y,sun.z};
+            const float sign=sun.z < -0.02f ? -1.f : 1.f;
+            for(int i=0;i<3;++i) {
+                r_.c.sunDir[i]=v[i]; r_.c.moonDir[i]=-v[i]; r_.light[i]=sign*v[i];
+            }
+        }
+        // Camera movement can change local atmosphere without changing the hour.
+        if (!changed && requested_ == started_) {
+            for (const auto& [k, x] : now_) {
+                if (!k.compare(0, 22, "local_atmosphere_cloud") ||
+                    !k.compare(0, 32, "local_atmosphere_light_pollution") || k.find("cirrus") != std::string::npos) continue;
+                const float was = made_[k];
+                if (fabsf(x - was) > 0.02f * std::max(fabsf(was), 1e-6f)) { ++requested_; break; }
+            }
+        }
+        if (!preview && !job_.valid() && requested_ != started_) {
+            started_ = requested_; made_ = now_;
+            job_ = std::async(std::launch::async, [v=now_, hour, az=lightAz_, el=lightEl_] {
+                return Make(v, hour, 2, az, el);
+            });
+        }
     }
     exposure = r_.exposure; ms = r_.ms; return fresh;
 }
-
-Sky::Result Sky::Make(const Values& all, float hour, int threads) {
+Sky::Result Sky::Make(const Values& all, float hour, int threads, float azOffset, float elOffset) {
     Result out; Consts& c_ = out.c; auto& pic_ = out.pic; float *light_ = out.light, *high_ = out.high, *skyUp_ = out.up, &exposure = out.exposure, &ms = out.ms; g_threads = threads;
     LARGE_INTEGER q0, q1, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     auto at = [&](const char* f, float def) { auto it = all.find(f); return it == all.end() ? def : it->second; };
@@ -266,7 +321,13 @@ Sky::Result Sky::Make(const Values& all, float hour, int threads) {
 
     // light in thousands of lux
     const float eye = 0.05f;
-    V3 sun = SunAt(hour), moon = sun * -1.0f;                  // full moon, opposite the sun
+    V3 sun = SunAt(hour);
+    if(azOffset!=0 || elOffset!=0) {
+        float az=atan2f(sun.y,sun.x)+azOffset;
+        float el=std::clamp(asinf(std::clamp(sun.z,-1.f,1.f))+elOffset,-kPi/2,kPi/2);
+        sun={cosf(el)*cosf(az),cosf(el)*sinf(az),sinf(el)};
+    }
+    V3 moon = sun * -1.0f;                  // full moon, opposite the sun
     float sunE = at("sky_scattering_sun_illuminance", 99968) / 1000, moonE = at("sky_scattering_moon_illuminance", 1) / 1000;
     V3 sunSky = col("sky_scattering_sun_col", {1, 1, 1}) * (sunE * at("sky_scattering_sun_intensity_multiplier", 1));
     V3 moonSky = col("sky_scattering_moon_col", {1, 1, 1}) * (moonE * at("sky_scattering_moon_intensity_multiplier", 1));

@@ -235,3 +235,113 @@ Development by suvyy.
 10. The 5,001-entity stress test remains below 60 FPS in the recorded samples. Dense authored interior profiling and native resource serialization remain pending.
 11. Optimized interior isolation to skip native world geometry and grass. A synthetic 5,001-entity isolated room measured 127.6 FPS and 6.95 ms world CPU time. This excludes the native world.
 12. Clarified the README development status and documented current verification and limitations in the PR overview.
+
+## 22. Unreleased — World workspace and viewport navigation
+
+Development by suvyy.
+
+1. Split the World workspace into a searchable project hierarchy, central viewport and contextual property inspector.
+2. Added resizable side panels, panel docking and floating, saved workspace layouts and F11 viewport focus mode.
+3. Moved transform tools, local coordinates, snapping and ground placement into the compact toolbar. Existing editor tools remain available in the Tools tab.
+4. Added LeonidaWalker and CodeWalker-style navigation presets, editable keyboard and mouse bindings including selection, camera speed and sensitivity settings.
+5. Added selection focus, orbit and level inspection cameras, Xbox controller navigation with adjustable deadzones, and searchable shortcut help.
+6. Saved navigation preferences and workspace layouts outside the game archives. The status bar reports frame rate, frame time, VRAM and loading.
+7. Built Windows Release and passed both regression suites. Live-tested world loading, selection, edit and scale shortcuts, preset selection and focus mode. Physical controller verification remains pending.
+
+## 23. Unreleased — Lighting and zoom navigation
+
+Development by suvyy.
+
+1. Added right-drag sun direction adjustment in the CodeWalker-style preset and Alt + right-drag in the LeonidaWalker preset.
+2. Added Z / X camera zoom and remappable lighting and zoom bindings.
+3. Added a lighting reset and labeled the day/night control. Sky previews update asynchronously.
+4. Windows Release and all three regression suites passed, including synthetic sun-direction and reset checks. Physical right-drag input remains to be verified live.
+
+## 24. Unreleased — Transform gizmo regression fix
+
+Development by suvyy.
+
+1. Restored immediate transform gizmo visibility when selecting entities in either navigation preset.
+2. Kept keyboard edit mode separate from gizmo visibility and preserved collision and interior tool handling.
+
+3. Unified viewport projection and picking around the actual viewport rectangle, including sidebar offsets.
+4. Added constant-screen-size translation arrows and planar handles, with rotation and scale handles retained.
+5. Added XYZ position, rotation and scale fields for selected world entities and project resources. Native edits create project overrides.
+6. Synchronized project and viewport entity selection and kept drag edits in a single undo operation.
+7. Added projection round-trip tests for offset and resized viewports. Windows Release and all three CTest suites passed.
+8. Live-tested selection and translation on a native world placement and exercised undo and redo. Separate live checks for imported models, collisions, rotated and scaled drags, and multiple DPI settings remain pending.
+## 25. Unreleased — Transform handle presentation
+
+Development by suvyy.
+
+1. Reviewed CodeWalker’s position widget sizing, coordinate modes and handle rendering.
+2. Added projected six-sided translation cones, L-shaped plane guides and yellow active-handle highlighting.
+3. Preserved world and local axis directions and existing transform interaction.
+4. Windows Release and all three CTest suites passed. Live comparison against CodeWalker remains unverified.
+5. Live-tested the updated build on the waterfront house. Local mode kept the same axes at zero rotation, and dragging red changed X only. Undid the test movement.
+
+## 26. Unreleased — Coordinate frame controls
+
+Development by suvyy.
+
+1. Added explicit World and Local controls using the selected object's current transform.
+2. Updated single-axis translation to intersect a camera-facing plane and constrain movement to the selected axis.
+3. Added tests for existing 90-degree rotations and nonuniform scale, including local translation and unchanged world axes.
+4. Windows Release and all three CTest suites passed. Live-tested a temporary 90-degree rotation on an existing house. World axes stayed fixed, Local axes turned, and dragging local X changed world Y. Undid both test edits.
+## 27. Unreleased — Screen-plane translation
+
+Development by suvyy.
+
+1. Added a center Move handle for dragging across the camera plane, including directly left and right on screen.
+2. Axis and coordinate-plane handles retain their existing constraints.3. Added Shift-drag on the center handle to lock movement to the dominant horizontal or vertical screen direction. Release Shift to move freely again.
+
+## 28. Unreleased — Time and lighting responsiveness
+
+Development by suvyy.
+
+1. Moved time and lighting changes to the same asynchronous sky update path after initial setup.
+2. Moving the time slider restores the timecycle sun direction after a manual right-drag adjustment.
+3. Added regression coverage for lighting reset and rapid time changes.
+
+## 29. Unreleased — Top-bar performance readout
+
+Development by suvyy.
+
+1. Added a compact FPS, frame time, GPU engine usage and local VRAM readout beside the view selector.
+2. Samples once per second and uses muted green, amber and red FPS indicators.
+3. Shows FPS alone when the menu has limited space. GPU usage displays N/A when unavailable.
+
+## 30. Unreleased — Camera speed controls
+
+Development by suvyy.
+
+1. Changed Z / X to increase or decrease camera speed using the same steps as the mouse wheel.
+2. Added a temporary viewport speed bar and delayed preference saving while keys repeat.
+3. Orbit wheel zoom remains available when orbiting.
+
+## 31. Unreleased — Sun drag limits
+
+Development by suvyy.
+
+1. Clamped the actual sun elevation at the horizon and zenith limits to prevent accumulated drag offsets from blocking reverse movement.
+2. Added regression checks for repeated elevation changes and reversing at both limits.
+
+## 32. Unreleased — Sun rotation frame-time benchmark
+
+Development by suvyy.
+
+1. Added an opt-in fixed-camera rendering benchmark using the viewport sun rotation method.
+2. Measured 70.1 FPS idle and 70.9 FPS during continuous sun rotation at 1280 × 800. The 99th-percentile frame time increased from 18.14 ms to 32.20 ms.
+3. Saved raw frame samples in docs/sun-drag-benchmark.csv. The test exercises lighting rotation programmatically and does not measure physical mouse input.
+
+## 33. Unreleased — Responsive sun dragging
+
+Development by suvyy.
+
+1. Updates sun and moon direction immediately during drag while retaining the last completed atmosphere.
+2. Defers full atmosphere generation until 180 ms after the last lighting movement and discards obsolete results.
+3. Reuses the fixed-camera sun benchmark to verify frame pacing after the change.
+
+4. Optimized run recorded 21.74 ms at the 99th percentile during sun rotation, compared with 32.20 ms in the earlier run. Idle was 14.40 ms in the optimized run.
+5. Average sun-rotation FPS was 58.3 in the optimized run. Run-to-run load differed, so average FPS gains are unverified. Raw samples are in docs/sun-drag-optimized.csv.
+6. Added a regression check for immediate direction preview without a full sky rebuild.

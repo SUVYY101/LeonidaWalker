@@ -252,7 +252,7 @@ inline void DrawMapCollections(WorldView& w) {
     }
     if(ImGui::Button("Delete map collection")) {p.Checkpoint(); p.maps.erase(p.maps.begin()+selected); selected=-1;}
 }
-inline void DrawExplorer(WorldView& w) {
+inline void DrawExplorer(WorldView& w,bool hierarchyOnly=false,bool inspectorOnly=false) {
     auto& p=w.project;
     auto& s=Selected();
 
@@ -261,6 +261,7 @@ inline void DrawExplorer(WorldView& w) {
     static bool checked=false;
     static uint64_t checkedRevision=0;
     static char filter[128]{};
+    if(!inspectorOnly) {
     ImGui::TextUnformatted("Project Explorer");
     static std::string fileValidationReport;
     if(ImGui::Button("Validate .lwresource")) {
@@ -358,10 +359,11 @@ inline void DrawExplorer(WorldView& w) {
     }
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##projectfilter","Filter resources",filter,sizeof filter);
+    }
     auto matches=[&](const std::string& name){return ContainsFolded(name,filter);};
     static float treeFraction=.48f;
     float available=ImGui::GetContentRegionAvail().y;
-    float height=std::clamp(available*treeFraction,75.f,std::max(75.f,available-105.f));
+    float height=hierarchyOnly?std::max(75.f,available):std::clamp(available*treeFraction,75.f,std::max(75.f,available-105.f));
     static std::unique_ptr<editor::ProjectTree> cached;
     static uint64_t revision=0;
     static size_t itemCount=0,collisionCount=0;
@@ -370,6 +372,7 @@ inline void DrawExplorer(WorldView& w) {
         revision=p.revision; itemCount=p.items.size(); collisionCount=p.collisions.size();
     }
     const auto& tree=*cached;
+    if(!inspectorOnly) {
     ImGui::BeginChild("projecttree",ImVec2(0,height),true);
     if(ImGui::TreeNode("Resource graph")) {DrawResourceGraph(w); ImGui::TreePop();}
     if(ImGui::TreeNode("Map collections")) {DrawMapCollections(w); ImGui::TreePop();}
@@ -398,7 +401,10 @@ inline void DrawExplorer(WorldView& w) {
             if(!branch) flags|=ImGuiTreeNodeFlags_Leaf;
             if(Is(Kind::Entity,i)) flags|=ImGuiTreeNodeFlags_Selected;
             bool open=ImGui::TreeNodeEx("entity",flags,"%s",label.c_str());
-            if(ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) Pick(Kind::Entity,i);
+            if(ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+                Pick(Kind::Entity,i);
+                w.SelectEntity((int)w.entityCount()+i,ImGui::GetIO().KeyCtrl);
+            }
             if(open) {
                 for(int c:tree.ownedCollisions[i]) {
                     ImGui::Indent(12); ImGui::PushID(-1-c); CollisionRow(p,c); ImGui::PopID(); ImGui::Unindent(12);
@@ -480,10 +486,13 @@ inline void DrawExplorer(WorldView& w) {
     }
 
     ImGui::EndChild();
+    if(hierarchyOnly) return;
     ImGui::InvisibleButton("##projectsplitter",ImVec2(-1,6));
     if(ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
     if(ImGui::IsItemActive() && available>0) treeFraction=std::clamp(treeFraction+ImGui::GetIO().MouseDelta.y/available,.18f,.78f);
     ImGui::SeparatorText("Property inspector");
+    }
+    if(hierarchyOnly) return;
     ImGui::BeginChild("projectproperties");
     auto matrix=[](const editor::Matrix& m) { ImGui::Text("Position %.3f, %.3f, %.3f",m[3],m[7],m[11]); };
     if(s.kind==Kind::Entity && s.index>=0 && (size_t)s.index<p.items.size()) {
@@ -501,14 +510,6 @@ inline void DrawExplorer(WorldView& w) {
             }
             ImGui::TreePop();
         }
-        ImGui::SeparatorText("World transform");
-        float pos[3],rot[3],scale[3]; world_editor_ui::Decompose(e.matrix.data(),pos,rot,scale);
-        bool activated=false;
-        bool positionChanged = ImGui::DragFloat3("Position",pos,.1f); activated |= ImGui::IsItemActivated();
-        bool rotationChanged = ImGui::DragFloat3("Rotation",rot,.5f); activated |= ImGui::IsItemActivated();
-        bool scaleChanged = ImGui::DragFloat3("Scale",scale,.01f,.001f,1000); activated |= ImGui::IsItemActivated();
-        if(activated) p.Checkpoint();
-        if(rotationChanged || scaleChanged) {world_editor_ui::Compose(e.matrix.data(),pos,rot,scale); p.Touch(); checked=false;} else if(positionChanged) {e.matrix[3]=pos[0]; e.matrix[7]=pos[1]; e.matrix[11]=pos[2]; p.Touch(); checked=false;}
         for(const auto& a:p.interiors) if(a.id==e.interior) for(const auto& r:a.rooms) if(r.id==e.room) {
             editor::Matrix inv;
             if(editor::Inverse(editor::RoomWorld(a,r),inv)) {
@@ -553,6 +554,8 @@ inline void DrawExplorer(WorldView& w) {
         ImGui::EndDisabled();
         ImGui::TextWrapped("Interior: %s",e.interior.empty()?"None":e.interior.c_str());
         ImGui::TextWrapped("Collision: %s",e.collision.empty()?"None":e.collision.c_str());
+        if(std::find(w.editSelection.begin(),w.editSelection.end(),(int)w.entityCount()+s.index)!=w.editSelection.end())
+            world_editor_ui::TransformFields(w);
     } else if(s.kind==Kind::Collision && s.index>=0 && (size_t)s.index<p.collisions.size()) {
         auto& c=p.collisions[s.index];
         ImGui::TextWrapped("%s",c.name.c_str());
@@ -562,6 +565,7 @@ inline void DrawExplorer(WorldView& w) {
         if(ImGui::Button("Select collision")) {
             w.ClearSelection(); collision_ui::Selected()=s.index; collision_ui::Mode()=1;
         }
+        world_editor_ui::CollisionFields(w,s.index);
     } else if((s.kind==Kind::Interior || s.kind==Kind::Room || s.kind==Kind::Portal) && s.index>=0 && (size_t)s.index<p.interiors.size()) {
         auto& a=p.interiors[s.index];
         ImGui::TextWrapped("%s",a.name.c_str());

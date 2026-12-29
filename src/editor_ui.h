@@ -28,6 +28,39 @@ inline editor::Vec Pivot(WorldView& w) {
     for(int id:w.editSelection) { auto e=w.Entity(id); for(int a=0;a<3;a++) p[a]+=e.m[a*4+3]; }
     for(float& v:p) v/=(float)w.editSelection.size(); return p;
 }
+inline void TransformFields(WorldView& w) {
+    if(w.editSelected<0 || w.editSelection.empty()) return;
+    static std::vector<WorldView::TransformEntry> entries;
+    static editor::Matrix start{};
+    auto e=w.Entity(w.editSelected);
+    float pos[3],rot[3],scale[3]; Decompose(e.m,pos,rot,scale);
+    ImGui::SeparatorText("World transform");
+    auto field=[&](const char* label,float* value,float speed,float lo,float hi) {
+        bool changed=ImGui::DragFloat3(label,value,speed,lo,hi);
+        if(ImGui::IsItemActivated()) { start=MatrixOf(e); entries=w.BeginTransform(LinkLod()); }
+        if(changed && !entries.empty()) {
+            editor::Matrix target,inv; Compose(target.data(),pos,rot,scale);
+            if(editor::Inverse(start,inv)) w.ApplyTransform(entries,editor::Multiply(target,inv));
+        }
+    };
+    field("Position XYZ",pos,.1f,0,0);
+    field("Rotation XYZ (deg)",rot,.5f,0,0);
+    field("Scale XYZ",scale,.01f,.001f,1000);
+}
+inline void CollisionFields(WorldView& w,int index) {
+    if(index<0 || (size_t)index>=w.project.collisions.size()) return;
+    auto& c=w.project.collisions[index];
+    float pos[3],rot[3],scale[3]; Decompose(c.transform.data(),pos,rot,scale);
+    ImGui::SeparatorText(c.owner>=0?"Owner-local transform":"World transform");
+    auto field=[&](const char* label,float* value,float speed,float lo,float hi) {
+        bool changed=ImGui::DragFloat3(label,value,speed,lo,hi);
+        if(ImGui::IsItemActivated()) w.project.Checkpoint();
+        if(changed) {Compose(c.transform.data(),pos,rot,scale); w.project.Touch();}
+    };
+    field("Position XYZ",pos,.1f,0,0);
+    field("Rotation XYZ (deg)",rot,.5f,0,0);
+    field("Scale XYZ",scale,.01f,.001f,1000);
+}
 inline void Tick(WorldView& w) {
     if(w.groundReady && w.editSelected>=0) {
         w.groundReady=false; auto e=w.Entity(w.editSelected); float dz=w.groundZ-e.pz();
@@ -102,16 +135,7 @@ inline void Controls(WorldView& w) {
         ImGui::Checkbox("Grid snap",&Grid()); ImGui::SameLine(); ImGui::SetNextItemWidth(95);
         ImGui::DragFloat("Grid step",&GridStep(),.1f,.01f,1000.f);
         ImGui::SameLine(); if(ImGui::Button("Snap to ground")) w.RequestGround();
-        float pos[3],rot[3],scale[3]; Decompose(e.m,pos,rot,scale);
-        auto field=[&](const char* label,float* v,float speed,float lo,float hi) {
-            bool changed=ImGui::DragFloat3(label,v,speed,lo,hi);
-            if(ImGui::IsItemActivated()) { fieldStart=MatrixOf(e); fieldEntries=w.BeginTransform(LinkLod()); }
-            if(changed && !fieldEntries.empty()) {
-                editor::Matrix target,inv; Compose(target.data(),pos,rot,scale);
-                if(editor::Inverse(fieldStart,inv)) w.ApplyTransform(fieldEntries,editor::Multiply(target,inv));
-            }
-        };
-        field("Position",pos,.1f,0,0); field("Rotation (degrees)",rot,.5f,0,0); field("Scale",scale,.01f,.001f,1000);
+        TransformFields(w);
         if(ImGui::TreeNode("Associations")) {
             int p=w.ProjectIndex(w.editSelected);
             if(p<0) { if(ImGui::Button("Create project metadata")) { w.project.Checkpoint(); w.EditItem(w.editSelected); w.SelectEntity(w.editSelected); } }
@@ -174,7 +198,7 @@ inline void Controls(WorldView& w) {
 }
 inline editor::Vec Cross(editor::Vec a,editor::Vec b) { return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}; }
 inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size,int collision=-1,const editor::Vec* anchor=nullptr) {
-    struct Drag { int axis=-1,mode=0; editor::Vec pivot{},dir{},radial{}; ImVec2 mouse{},screenDir{};
+    struct Drag { int axis=-1,mode=0,screenLock=-1; editor::Vec pivot{},dir{},radial{},planeStart{},planeU{},planeV{},axisPlane{}; bool rayAxis=false; ImVec2 mouse{},screenDir{};
         float units=1; int collision=-1; editor::Matrix start=editor::Identity(), inverseOwner=editor::Identity(); std::vector<WorldView::TransformEntry> entries; };
     static Drag drag;
     bool collisionValid=collision>=0 && (size_t)collision<w.project.collisions.size();
@@ -190,27 +214,33 @@ inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size,int collision=-1,const 
     } else { auto e=w.Entity(w.editSelected); mat=MatrixOf(e); pivot=Pivot(w); }
     if(drag.axis>=0 && drag.collision!=collision) { drag.axis=-1; w.editorDragging=false; }
     if(drag.axis>=0) pivot=drag.pivot;
-    editor::Matrix basis=Local() ? editor::Basis(mat) : editor::Identity();
-    float f[3]={cosf(w.pitch)*cosf(w.yaw),cosf(w.pitch)*sinf(w.yaw),sinf(w.pitch)};
-    float r[3]={sinf(w.yaw),-cosf(w.yaw),0},u[3]={-sinf(w.pitch)*cosf(w.yaw),-sinf(w.pitch)*sinf(w.yaw),cosf(w.pitch)};
+    editor::Matrix basis=editor::TransformFrame(mat,Local());
+    editor::Viewport viewport(origin.x,origin.y,(float)(int)size.x,(float)(int)size.y,WorldView::ViewportFov,
+        {w.cam[0],w.cam[1],w.cam[2]},w.yaw,w.pitch);
     auto project=[&](editor::Vec p,ImVec2& out) {
-        float d=0,x=0,y=0; for(int a=0;a<3;a++) { float t=p[a]-w.cam[a]; d+=t*f[a]; x+=t*r[a]; y+=t*u[a]; }
-        if(d<.4f) return false;
-        float k=size.y/(2*tanf(.5f)*d); out=ImVec2(origin.x+size.x/2+x*k,origin.y+size.y/2-y*k); return true;
+        return viewport.Project(p,out.x,out.y);
     };
-    auto rayPlane=[&](ImVec2 mouse,editor::Vec axis,editor::Vec& radial) {
-        float ty=tanf(.5f),x=((mouse.x-origin.x-size.x/2)*2/size.y)*ty,y=(-(mouse.y-origin.y-size.y/2)*2/size.y)*ty;
-        editor::Vec ray{},to{}; for(int a=0;a<3;a++) { ray[a]=f[a]+r[a]*x+u[a]*y; to[a]=pivot[a]-w.cam[a]; }
+    auto planePoint=[&](ImVec2 mouse,editor::Vec axis,editor::Vec& point) {
+        auto ray=viewport.Ray(mouse.x,mouse.y);
+        editor::Vec to{}; for(int a=0;a<3;a++) to[a]=pivot[a]-w.cam[a];
         float den=editor::Dot(ray,axis); if(fabsf(den)<1e-4f) return false;
         float t=editor::Dot(to,axis)/den; if(t<=0) return false;
-        for(int a=0;a<3;a++) radial[a]=w.cam[a]+ray[a]*t-pivot[a];
+        for(int a=0;a<3;a++) point[a]=w.cam[a]+ray[a]*t-pivot[a];
+        return true;
+    };
+    auto rayPlane=[&](ImVec2 mouse,editor::Vec axis,editor::Vec& radial) {
+        if(!planePoint(mouse,axis,radial)) return false;
         radial=editor::Unit(radial); return editor::Dot(radial,radial)>.5f;
     };
     ImVec2 center; if(!project(pivot,center)) { drag.axis=-1; w.editorDragging=false; return; }
-    float depth=0; for(int a=0;a<3;a++) depth+=(pivot[a]-w.cam[a])*f[a];
-    float length=std::max(.05f,depth*2*tanf(.5f)*80/size.y);
+    editor::Vec toPivot{}; for(int a=0;a<3;a++) toPivot[a]=pivot[a]-w.cam[a];
+    float depth=editor::Dot(toPivot,viewport.forward);
+    float length=std::max(.05f,depth*2*tanf(WorldView::ViewportFov*.5f)*80/viewport.h);
     auto mouse=ImGui::GetIO().MousePos;
-    const ImU32 colors[3]={IM_COL32(245,78,75,255),IM_COL32(80,225,100,255),IM_COL32(80,150,255,255)};
+    const ImU32 colors[3]={IM_COL32(255,65,65,255),IM_COL32(65,235,85,255),IM_COL32(65,135,255,255)};
+    const ImU32 selectedColor=IM_COL32(255,220,55,255);
+    static int previousHover=-1;
+    int active=drag.axis>=0 ? drag.axis : previousHover;
     ImDrawList* dl=ImGui::GetWindowDrawList(); dl->PushClipRect(origin,ImVec2(origin.x+size.x,origin.y+size.y),true);
     float best=9; int hover=-1; ImVec2 ends[3]{};
     auto segment=[&](ImVec2 a,ImVec2 b,int axis) {
@@ -218,12 +248,12 @@ inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size,int collision=-1,const 
         float t=n>1 ? std::clamp(((mouse.x-a.x)*vx+(mouse.y-a.y)*vy)/n,0.f,1.f) : 0;
         float dist=hypotf(mouse.x-a.x-t*vx,mouse.y-a.y-t*vy);
         if(dist<best) { best=dist; hover=axis; }
-        dl->AddLine(a,b,colors[axis],2.5f);
+        dl->AddLine(a,b,active==axis ? selectedColor : colors[axis],2.5f);
     };
     for(int axis=0;axis<3;axis++) {
-        editor::Vec dir={basis[axis],basis[4+axis],basis[8+axis]};
+        editor::Vec dir=editor::Axis(basis,axis);
         if(Mode()==1) {
-            editor::Vec b={basis[(axis+1)%3],basis[4+(axis+1)%3],basis[8+(axis+1)%3]};
+            editor::Vec b=editor::Axis(basis,(axis+1)%3);
             editor::Vec c=Cross(dir,b); ImVec2 prev{}; bool have=false;
             for(int k=0;k<=64;k++) {
                 float t=k*6.2831853f/64; editor::Vec v{};
@@ -234,22 +264,90 @@ inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size,int collision=-1,const 
         } else {
             editor::Vec q=pivot; for(int a=0;a<3;a++) q[a]+=dir[a]*length;
             if(!project(q,ends[axis])) continue;
-            segment(center,ends[axis],axis);
+            if(Mode()==0) {
+                ImVec2 start; editor::Vec p=pivot;
+                for(int a=0;a<3;a++) p[a]+=dir[a]*length*.2f;
+                if(project(p,start)) segment(start,ends[axis],axis);
+            } else segment(center,ends[axis],axis);
             if(Mode()==2) dl->AddRectFilled(ImVec2(ends[axis].x-5,ends[axis].y-5),ImVec2(ends[axis].x+5,ends[axis].y+5),colors[axis]);
-            else dl->AddCircleFilled(ends[axis],4,colors[axis]);
+            else if(Mode()==0) {
+                // Project a six-sided cone in the same coordinate frame as the axis.
+                int b=(axis+1)%3,c=(axis+2)%3;
+                editor::Vec tip=pivot; for(int a=0;a<3;a++) tip[a]+=dir[a]*length*1.33f;
+                ImVec2 st,ring[6]; bool valid=project(tip,st);
+                for(int j=0;j<6;j++) {
+                    float t=j*6.2831853f/6;
+                    editor::Vec p=q;
+                    for(int a=0;a<3;a++) p[a]+=length*.065f*(basis[a*4+b]*cosf(t)+basis[a*4+c]*sinf(t));
+                    valid &= project(p,ring[j]);
+                }
+                if(valid) for(int j=0;j<6;j++)
+                    dl->AddTriangleFilled(st,ring[j],ring[(j+1)%6],active==axis ? selectedColor : colors[axis]);
+            }
         }
     }
+    if(Mode()==0) for(int normal=0;normal<3;++normal) {
+        int b=(normal+1)%3,c=(normal+2)%3;
+        editor::Vec u=editor::Axis(basis,b),v=editor::Axis(basis,c);
+        ImVec2 corners[4]; bool valid=true;
+        const float offsets[4][2]={{0,0},{.4f,0},{.4f,.4f},{0,.4f}};
+        for(int j=0;j<4;++j) {
+            editor::Vec p=pivot; for(int k=0;k<3;++k) p[k]+=length*(u[k]*offsets[j][0]+v[k]*offsets[j][1]);
+            valid &= project(p,corners[j]);
+        }
+        if(!valid) continue;
+        bool pos=false,neg=false;
+        for(int j=0;j<4;++j) {
+            auto a=corners[j],b=corners[(j+1)%4];
+            float cross=(b.x-a.x)*(mouse.y-a.y)-(b.y-a.y)*(mouse.x-a.x);
+            pos|=cross>0; neg|=cross<0;
+        }
+        bool over=!(pos&&neg) && (pos||neg);
+        if(over && hover<0) hover=3+normal;
+        if(active==3+normal)
+            dl->AddQuadFilled(corners[0],corners[1],corners[2],corners[3],IM_COL32(255,220,55,110));
+        dl->AddLine(corners[1],corners[2],active==3+normal ? selectedColor : colors[b],1.5f);
+        dl->AddLine(corners[2],corners[3],active==3+normal ? selectedColor : colors[c],1.5f);
+    }
+    if(Mode()==0) {
+        // The center moves in the camera plane, like CodeWalker's XYZ handle.
+        if(hypotf(mouse.x-center.x,mouse.y-center.y)<7) hover=6;
+        dl->AddCircleFilled(center,5,active==6 ? selectedColor : IM_COL32(235,235,235,255));
+        dl->AddCircle(center,5,IM_COL32(45,45,45,255),16,1.5f);
+    }
+    previousHover=hover;
     dl->PopClipRect();
     bool inside=mouse.x>=origin.x && mouse.y>=origin.y && mouse.x<origin.x+size.x && mouse.y<origin.y+size.y;
     if(drag.axis<0 && hover>=0 && inside && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         drag=Drag{}; drag.axis=hover; drag.mode=Mode(); drag.pivot=pivot; drag.mouse=mouse;
-        drag.dir={basis[hover],basis[4+hover],basis[8+hover]};
-        if(drag.mode==1) {
+        int axis=hover%3;
+        drag.dir=editor::Axis(basis,axis);
+        if(hover==6) {
+            drag.dir=viewport.forward;
+            drag.planeU=viewport.right;
+            drag.planeV=viewport.up;
+            if(!planePoint(mouse,drag.dir,drag.planeStart)) {drag.axis=-1; return;}
+        } else if(hover>=3) {
+            int b=(axis+1)%3,c=(axis+2)%3;
+            drag.planeU=editor::Axis(basis,b);
+            drag.planeV=editor::Axis(basis,c);
+            if(!planePoint(mouse,drag.dir,drag.planeStart)) {drag.axis=-1; return;}
+        } else if(drag.mode==1) {
             if(!rayPlane(mouse,drag.dir,drag.radial)) { drag.axis=-1; return; }
         } else {
             float x=ends[hover].x-center.x,y=ends[hover].y-center.y,n=hypotf(x,y);
             if(n<1) { drag.axis=-1; return; }
             drag.screenDir=ImVec2(x/n,y/n); drag.units=length/n;
+            if(drag.mode==0) {
+                // Intersect a camera-facing plane containing the chosen axis.
+                // Keep the initial hit so starting a drag never moves the object.
+                editor::Vec view{}; for(int a=0;a<3;a++) view[a]=w.cam[a]-pivot[a];
+                float along=editor::Dot(view,drag.dir);
+                for(int a=0;a<3;a++) drag.axisPlane[a]=view[a]-along*drag.dir[a];
+                drag.axisPlane=editor::Unit(drag.axisPlane);
+                drag.rayAxis=editor::Dot(drag.axisPlane,drag.axisPlane)>.5f &&
+                    planePoint(mouse,drag.axisPlane,drag.planeStart);
+            }
         }
         drag.collision=collision;
         if(collisionValid) {
@@ -263,17 +361,45 @@ inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size,int collision=-1,const 
     if(drag.axis>=0) {
         bool released=!ImGui::IsMouseDown(ImGuiMouseButton_Left);
         float amount=0;
-        if(drag.mode==1) {
+        editor::Matrix delta=editor::Identity();
+        if(drag.axis>=3) {
+            editor::Vec point;
+            if(!planePoint(mouse,drag.dir,point)) { if(released) {drag.axis=-1; w.editorDragging=false;} return; }
+            for(int a=0;a<3;++a) point[a]-=drag.planeStart[a];
+            float u=editor::Dot(point,drag.planeU),v=editor::Dot(point,drag.planeV);
+            if(drag.axis==6) {
+                if(!ImGui::GetIO().KeyShift) drag.screenLock=-1;
+                else {
+                    float dx=mouse.x-drag.mouse.x,dy=mouse.y-drag.mouse.y;
+                    if(drag.screenLock<0 && hypotf(dx,dy)>3)
+                        drag.screenLock=fabsf(dx)>=fabsf(dy) ? 0 : 1;
+                    if(drag.screenLock==0) v=0;
+                    if(drag.screenLock==1) u=0;
+                }
+            }
+            if(Grid()) {u=editor::Snap(u,GridStep()); v=editor::Snap(v,GridStep());}
+            for(int a=0;a<3;++a) delta[a*4+3]=u*drag.planeU[a]+v*drag.planeV[a];
+        } else if(drag.mode==1) {
             editor::Vec radial;
             if(!rayPlane(mouse,drag.dir,radial)) { if(released) { drag.axis=-1; w.editorDragging=false; } return; }
             amount=atan2f(editor::Dot(drag.dir,Cross(drag.radial,radial)),editor::Dot(drag.radial,radial));
             if(Grid()) amount=editor::Snap(amount,15/deg);
         } else {
             float px=(mouse.x-drag.mouse.x)*drag.screenDir.x+(mouse.y-drag.mouse.y)*drag.screenDir.y;
-            if(drag.mode==0) { amount=px*drag.units; if(Grid()) amount=editor::Snap(amount,GridStep()); }
+            if(drag.mode==0) {
+                amount=px*drag.units;
+                if(drag.rayAxis) {
+                    editor::Vec point;
+                    if(planePoint(mouse,drag.axisPlane,point)) {
+                        for(int a=0;a<3;a++) point[a]-=drag.planeStart[a];
+                        amount=editor::Dot(point,drag.dir);
+                    }
+                }
+                if(Grid()) amount=editor::Snap(amount,GridStep());
+            }
             else { amount=expf(std::clamp(px*.01f,-6.f,6.f)); if(Grid()) amount=std::max(.001f,editor::Snap(amount,.1f)); }
         }
-        auto delta=editor::Delta(drag.pivot,drag.dir,amount,drag.mode);
+        if(drag.axis<3) delta=editor::Delta(drag.pivot,drag.dir,amount,drag.mode);
         if(collisionValid) w.project.collisions[collision].transform=editor::Multiply(drag.inverseOwner,editor::Multiply(delta,drag.start));
         else w.ApplyTransform(drag.entries,delta);
         if(released) { drag.axis=-1; w.editorDragging=false; }

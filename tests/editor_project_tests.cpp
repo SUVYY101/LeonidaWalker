@@ -1,3 +1,4 @@
+#include "camera_speed.h"
 #include "resource_graph.h"
 #include "resource_validation.h"
 #include "resource_description.h"
@@ -15,6 +16,45 @@
 static void check(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
 int main() {
     try {
+        {
+            float speed=camera_speed::Adjust(60,1);
+            check(std::abs(speed-75)<.001f,"speed increase matches wheel");
+            check(std::abs(camera_speed::Adjust(speed,-1)-60)<.001f,"speed step reversible");
+            check(camera_speed::Adjust(1,-100)==1 && camera_speed::Adjust(5000,100)==5000,"speed bounds");
+            check(camera_speed::Fraction(1)==0 && std::abs(camera_speed::Fraction(5000)-1)<.0001f,"speed bar endpoints");
+        }
+        {
+            // An already-rotated, nonuniformly scaled object keeps its
+            // orientation in Local mode. Switching frames never changes it.
+            auto object=editor::Multiply(editor::Delta({0,0,0},{0,0,1},1.5707963268f,1),
+                                         editor::Matrix{2,0,0,12, 0,3,0,-4, 0,0,4,7});
+            auto saved=object;
+            auto world=editor::TransformFrame(object,false);
+            auto local=editor::TransformFrame(object,true);
+            auto x=editor::Axis(local,0), y=editor::Axis(local,1), z=editor::Axis(local,2);
+            check(editor::Axis(world,0)==editor::Vec{1,0,0},"world X stays global");
+            check(std::abs(x[0])<1e-4f && std::abs(x[1]-1)<1e-4f,"local X follows rotation");
+            check(std::abs(y[0]+1)<1e-4f && std::abs(y[1])<1e-4f &&
+                  std::abs(z[2]-1)<1e-4f,"local Y and Z follow rotation");
+            auto moved=editor::Multiply(editor::Delta({},x,5,0),object);
+            check(std::abs(moved[3]-object[3])<1e-4f &&
+                  std::abs(moved[7]-object[7]-5)<1e-4f && object==saved,"local translation uses rotated axis");
+        }
+        {
+            // Screen-space coordinates include sidebar offsets and use the
+            // current viewport size at each DPI/layout scale.
+            for(float dpi:{1.f,1.5f,2.f}) for(float width:{420.f,1100.f,1920.f}) {
+                editor::Viewport view(320*dpi,75*dpi,width*dpi,640*dpi,1.f,{12,-3,8},.8f,-.35f);
+                for(float u:{.1f,.5f,.9f}) for(float v:{.1f,.5f,.9f}) {
+                    float x=view.x+view.w*u,y=view.y+view.h*v;
+                    auto ray=view.Ray(x,y); auto p=view.camera;
+                    for(int k=0;k<3;++k) p[k]+=ray[k]*30;
+                    float px=0,py=0;
+                    check(view.Project(p,px,py) && std::abs(px-x)<.002f*dpi &&
+                          std::abs(py-y)<.002f*dpi,"viewport projection round trip");
+                }
+            }
+        }
         {
             editor::Project fixture;
             editor::Item root; root.path="models/root"; root.model=0; root.matrix=editor::Identity();
@@ -63,7 +103,14 @@ int main() {
               loaded.items[0].matrix==item.matrix && loaded.items[0].signature==item.signature,"round trip");
         check(loaded.items[0].model==-1,"runtime model is rebound");
         bool rejected=false;
-        try { editor::Project::Parse("{\"version\":1,\"entities\":[{\"source\":-1}]}"); } catch(...) { rejected=true; }
+        try {
+        {
+            float speed=camera_speed::Adjust(60,1);
+            check(std::abs(speed-75)<.001f,"speed increase matches wheel");
+            check(std::abs(camera_speed::Adjust(speed,-1)-60)<.001f,"speed step reversible");
+            check(camera_speed::Adjust(1,-100)==1 && camera_speed::Adjust(5000,100)==5000,"speed bounds");
+            check(camera_speed::Fraction(1)==0 && std::abs(camera_speed::Fraction(5000)-1)<.0001f,"speed bar endpoints");
+        } editor::Project::Parse("{\"version\":1,\"entities\":[{\"source\":-1}]}"); } catch(...) { rejected=true; }
         check(rejected,"invalid input rejected");
         editor::Matrix identity=editor::Identity(), inv;
         check(editor::Inverse(identity,inv) && inv==identity,"identity inverse");

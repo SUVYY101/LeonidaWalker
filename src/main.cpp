@@ -20,6 +20,7 @@
 #include <fstream>
 
 #include "perf.h"
+#include "toolbar_performance.h"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
@@ -978,6 +979,8 @@ static void DrawFrame() {
             ImGui::TextColored(C_DIM, "UI: Dear ImGui (MIT license)");
             ImGui::EndMenu();
         }
+        // Compact performance readout beside the view selector.
+        toolbar_performance::Draw(ImGui::GetWindowWidth() - 550);
         // mod seçici
         ImGui::SameLine(ImGui::GetWindowWidth() - 550);
         if (ImGui::MenuItem("TTPF textures", nullptr, !g_rpf9)) { g_rpf9 = g_world = g_model = g_clothes = false; }
@@ -1293,6 +1296,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr); g_ctx->ClearRenderTargetView(g_rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         PERF("ui-draw");
+        if (Rpf9SunBench()) done = true;
         if (std::wstring lapse = Rpf9Lapse(); !lapse.empty()) CaptureBackbuffer(lapse);
         static const int asked = getenv("TTPF_QUIET") ? atoi(getenv("TTPF_QUIET")) : 20; const int quiet = rolling ? kTakes : asked;      // testing aid: frames drawn once all is loaded
         if (g_rpf9 && Rpf9Busy()) frame = std::min(frame, captureFrames - quiet);    // until all has been read

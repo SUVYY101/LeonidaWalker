@@ -27,6 +27,14 @@ inline Matrix Basis(const Matrix& m) {
     for(int j=0;j<3;j++) { Vec v=Unit({m[j],m[4+j],m[8+j]}); for(int r=0;r<3;r++) b[r*4+j]=v[r]; }
     return b;
 }
+// Gizmos use directions from the current object transform. Translation and
+// scale must never affect the coordinate frame when switching modes.
+inline Matrix TransformFrame(const Matrix& object,bool local) {
+    return local ? Basis(object) : Identity();
+}
+inline Vec Axis(const Matrix& frame,int axis) {
+    return {frame[axis],frame[4+axis],frame[8+axis]};
+}
 inline Matrix Delta(Vec pivot,Vec axis,float amount,int mode) {
     Matrix d=Identity(); axis=Unit(axis);
     if(mode==0) { for(int r=0;r<3;r++) d[r*4+3]=axis[r]*amount; return d; }
@@ -41,4 +49,30 @@ inline Matrix Delta(Vec pivot,Vec axis,float amount,int mode) {
     return d;
 }
 inline float Snap(float v,float step) { return step>0 ? std::round(v/step)*step : v; }
+// Coordinates are ImGui screen coordinates in logical pixels, including the
+// viewport's offset. Width and height match the rendered texture dimensions.
+struct Viewport {
+    float x,y,w,h,fov;
+    Vec camera,forward,right,up;
+    Viewport(float x,float y,float w,float h,float fov,Vec camera,float yaw,float pitch)
+        : x(x),y(y),w(w),h(h),fov(fov),camera(camera),
+          forward{std::cos(pitch)*std::cos(yaw),std::cos(pitch)*std::sin(yaw),std::sin(pitch)},
+          right{std::sin(yaw),-std::cos(yaw),0},
+          up{-std::sin(pitch)*std::cos(yaw),-std::sin(pitch)*std::sin(yaw),std::cos(pitch)} {}
+    bool Project(Vec p,float& sx,float& sy,float nearPlane=.4f) const {
+        if(w<=0 || h<=0) return false;
+        for(int i=0;i<3;++i) p[i]-=camera[i];
+        float d=Dot(p,forward);
+        if(d<nearPlane) return false;
+        float k=h/(2*std::tan(fov*.5f)*d);
+        sx=x+w*.5f+Dot(p,right)*k; sy=y+h*.5f-Dot(p,up)*k; return true;
+    }
+    Vec Ray(float sx,float sy) const {
+        if(w<=0 || h<=0) return {};
+        float t=2*std::tan(fov*.5f)/h;
+        float u=(sx-x-w*.5f)*t, v=(y+h*.5f-sy)*t;
+        Vec d{}; for(int i=0;i<3;++i) d[i]=forward[i]+right[i]*u+up[i]*v;
+        return Unit(d);
+    }
+};
 }

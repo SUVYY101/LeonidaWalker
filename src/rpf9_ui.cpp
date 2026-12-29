@@ -47,6 +47,7 @@ extern std::string g_gpuName, g_apiName;
 #include "mesh_view.h"
 #include "world_view.h"
 #include "project_inspection.h"
+#include "viewport_navigation.h"
 #include "resource_graph.h"
 #include "resource_validation.h"
 #include "resource_description.h"
@@ -1674,10 +1675,42 @@ static void OpenCollisionModel(const editor::Collision& c);
 #include "interior_ui.h"
 #include "interior_viewport_ui.h"
 #include "project_explorer_ui.h"
+#include "world_workspace.h"
 
 
 void DrawWorldToolbar() {
     WorldView& w = S.world;
+    world_workspace::Menu(); ImGui::SameLine();
+    auto tool=[](const char* name,int mode) {
+        if(ImGui::RadioButton(name,world_editor_ui::Mode()==mode)) {
+            world_editor_ui::Mode()=mode;
+            viewport_navigation::State().editing=true;
+        }
+    };
+    tool("Move",0); ImGui::SameLine();
+    tool("Rotate",1); ImGui::SameLine();
+    tool("Scale",2); ImGui::SameLine();
+    if(ImGui::RadioButton("World",!world_editor_ui::Local())) world_editor_ui::Local()=false;
+    if(ImGui::IsItemHovered()) ImGui::SetTooltip("Use global map axes");
+    ImGui::SameLine();
+    if(ImGui::RadioButton("Local",world_editor_ui::Local())) world_editor_ui::Local()=true;
+    if(ImGui::IsItemHovered()) ImGui::SetTooltip("Use the selected object's existing orientation");
+    ImGui::SameLine();
+    ImGui::Checkbox("Snap",&world_editor_ui::Grid()); ImGui::SameLine();
+    ImGui::SetNextItemWidth(75); ImGui::DragFloat("##snapstep",&world_editor_ui::GridStep(),.1f,.01f,1000.f,"%.2f");
+    ImGui::SameLine(); if(ImGui::Button("Ground")) w.RequestGround();
+    ImGui::SameLine();
+    if(ImGui::Button("Navigation / Help")) ImGui::OpenPopup("Viewport navigation");
+    if(ImGui::BeginPopupModal("Viewport navigation",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::BeginChild("navigation-settings",ImVec2(420,420),ImGuiChildFlags_Borders);
+        viewport_navigation::DrawSettings(); ImGui::EndChild();
+        if(ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    const auto& nav=viewport_navigation::State();
+    ImGui::TextDisabled("%s",nav.editing?"Editing":nav.orbiting?"Orbit":nav.walking?"Walk camera":"Navigate");
+    ImGui::Separator();
     if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "Tile"); ImGui::SameLine();
     ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x-260.f,100.f,380.f)); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
@@ -1692,11 +1725,11 @@ void DrawWorldToolbar() {
     static bool pickerEnv = GetEnvironmentVariableW(L"TTPF_OPEN_TILES", nullptr, 0) > 0;   // testing aid
     if (pickerEnv && S.files && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
     DrawTilePicker();
-    ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
+    ImGui::TextColored(C_DIM, "Day / night"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
     {
         char clock[16]; int mins = std::clamp((int)(w.hour * 60 + 0.5f), 0, 1439); snprintf(clock, sizeof clock, "%02d:%02d", mins / 60, mins % 60);
-        ImGui::SliderFloat("##hour", &w.hour, 0, 23.99f, clock);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Time of day: the game's own sky, sun and haze settings for this hour");
+        if (ImGui::SliderFloat("##hour", &w.hour, 0, 23.99f, clock, ImGuiSliderFlags_NoRoundToFormat)) w.timecycle.ResetLight();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Time of day restores the timecycle sun direction after a manual lighting drag");
         auto& names = w.timecycle.names();
         ImGui::SameLine(); ImGui::TextColored(C_DIM, "Weather"); ImGui::SameLine(); ImGui::SetNextItemWidth(200);
         ImGui::BeginDisabled(names.empty());
@@ -1709,6 +1742,8 @@ void DrawWorldToolbar() {
     }
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
+    ImGui::SameLine(); if(ImGui::Button("Reset lighting")) w.timecycle.ResetLight();
+    if(ImGui::IsItemHovered()) ImGui::SetTooltip("Restore the timecycle's sun direction");
 
 }
 
@@ -1739,11 +1774,25 @@ void DrawWorld() {
     recovery_ui::Recovery().Tick(w.project);
     project_explorer_ui::TickImports(w);
     w.Draw(sz.x, sz.y); collision_ui::UpdateInstances(w,S.meshes,IndexPaths().cache,ImGui::GetTime());
+    auto& nav=viewport_navigation::State();
+    if(nav.transform>=0) {world_editor_ui::Mode()=nav.transform; nav.transform=-1;}
     if(bench.Active()) {
         auto stats=bench.phase?collision_gpu::GetStats():collision_gpu::Stats{};
         bench.Tick(ImGui::GetIO().DeltaTime*1000.,stats,collision_gpu::LocalUsage());
         if(!bench.Active()) collision_ui::Mode()=bench.oldMode;
-    } collision_ui::Draw(w,p0,sz); if(w.interiorTool) interior_viewport_ui::Draw(w,p0,sz); else if(w.collisionPicking) { if(collision_ui::Selected()>=0) world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr); } else world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
+    }
+    collision_ui::Draw(w,p0,sz);
+    if(w.interiorTool) interior_viewport_ui::Draw(w,p0,sz);
+    else if(w.collisionPicking) {
+        if(collision_ui::Selected()>=0)
+            world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),
+                collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr);
+    } else {
+        // Selection exposes the active transform gizmo in either navigation preset.
+        // Edit mode controls keyboard shortcuts, independent of gizmo visibility.
+        world_editor_ui::Gizmo(w,p0,sz);
+    }
+    static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;
 
 }
 
@@ -2036,7 +2085,7 @@ static void DrawPicked() {
             if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; w.SelectEntity(o.entity); }
         }
     }
-    if (clear) { w.hits.clear(); w.hitSel = -1; w.pickNew = false; }
+    if (clear) { w.ClearSelection(); w.pickNew = false; }
 }
 static void DrawModelList() {
     SectionTitle("MODEL");
@@ -2473,7 +2522,7 @@ void DrawRight() {
         lastEntity=entity; lastCollision=collision; lastNative=native;
         if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyScroll)) return;
         static bool testProjectTab=getenv("TTPF_TEST_PROJECT_TAB")!=nullptr;
-        if (ImGui::BeginTabItem("Project",nullptr,std::exchange(testProjectTab,false) ? ImGuiTabItemFlags_SetSelected : 0)) {
+        if (ImGui::BeginTabItem("Project",nullptr,(std::exchange(testProjectTab,false) || project_explorer_ui::OpenEditors()) ? ImGuiTabItemFlags_SetSelected : 0)) {
             ImGui::BeginChild("wproject");
             if(!w.empty()) project_explorer_ui::Draw(w);
             else ImGui::TextDisabled("Load a world to inspect the project.");
@@ -2779,20 +2828,89 @@ void Rpf9WorldDraw(float h) {
         editor::Collision c; c.name="Synthetic collision box"; c.geometry=editor::CollisionBox(4,3,2);
         OpenCollisionModel(c);
     }
-    float toolbarH = ImGui::GetFrameHeightWithSpacing()*2 + ImGui::GetStyle().WindowPadding.y*2;
+    float toolbarH = ImGui::GetFrameHeightWithSpacing()*3 + ImGui::GetStyle().WindowPadding.y*2;
     ImGui::BeginChild("worldtoolbar", ImVec2(0,toolbarH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
     DrawWorldToolbar();
     ImGui::EndChild();
     h = std::max(20.f, h-toolbarH-ImGui::GetStyle().ItemSpacing.y);
-    float rightW = std::min(480.f, std::max(330.f, ImGui::GetContentRegionAvail().x*0.30f)), sp = ImGui::GetStyle().ItemSpacing.x;
-    float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
-    ImGui::BeginChild("wcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    DrawWorld();
-    ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("wright", ImVec2(rightW, h), ImGuiChildFlags_Borders);
-    DrawRight();
-    ImGui::EndChild();
+    auto& layout=world_workspace::Get();
+    float width=ImGui::GetContentRegionAvail().x, spacing=ImGui::GetStyle().ItemSpacing.x;
+    int left=-1,right=-1;
+    if(!layout.focus && width>=700) for(int i=0;i<2;++i) {
+        if(layout.panels[i].dock==0) left=i;
+        if(layout.panels[i].dock==1) right=i;
+    }
+    static int lastViewportSelection=-1;
+    if(S.world.editSelected!=lastViewportSelection) {
+        lastViewportSelection=S.world.editSelected;
+        int p=S.world.ProjectIndex(lastViewportSelection);
+        if(p>=0) project_explorer_ui::Pick(project_explorer_ui::Kind::Entity,p);
+        else if(lastViewportSelection>=0 &&
+                project_explorer_ui::Selected().kind==project_explorer_ui::Kind::Entity)
+            project_explorer_ui::Selected()={};
+    }
+    auto panel=[&](int i) {
+        world_workspace::Header(i);
+        if(i==0) {
+            if(!S.world.empty()) {
+                auto old=project_explorer_ui::Selected();
+                project_explorer_ui::DrawExplorer(S.world,true);
+                const auto& selected=project_explorer_ui::Selected();
+                if((selected.kind!=old.kind || selected.index!=old.index || selected.key!=old.key) &&
+                   selected.kind!=project_explorer_ui::Kind::Entity)
+                    S.world.ClearSelection();
+            }
+            else ImGui::TextDisabled("Load a world to browse project resources.");
+        } else if(ImGui::BeginTabBar("world-inspector-tabs")) {
+            if(ImGui::BeginTabItem("Properties")) {
+                if(!S.world.empty() && collision_ui::Mode()!=0 && collision_ui::Selected()>=0 &&
+                   project_explorer_ui::Selected().kind==project_explorer_ui::Kind::None) {
+                    DrawWorldInfo();
+                    world_editor_ui::CollisionFields(S.world,collision_ui::Selected());
+                }
+                else if(!S.world.empty() && S.world.editSelected>=0 && S.world.ProjectIndex(S.world.editSelected)<0 &&
+                        project_explorer_ui::Selected().kind==project_explorer_ui::Kind::None) {
+                    DrawPicked();
+                    world_editor_ui::TransformFields(S.world);
+                }
+                else if(!S.world.empty()) project_explorer_ui::DrawExplorer(S.world,false,true);
+                else ImGui::TextDisabled("Select a project resource.");
+                ImGui::EndTabItem();
+            }
+            bool testTools=std::getenv("TTPF_TEST_PROJECT_WORKFLOW")!=nullptr;
+            if(ImGui::BeginTabItem("Tools",nullptr,(project_explorer_ui::OpenEditors() || testTools)?ImGuiTabItemFlags_SetSelected:0)) {
+                DrawRight(); ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+    };
+    float budget=std::max(0.f,width-330.f);
+    float lw=left>=0?std::min(layout.left,budget*.5f):0;
+    bool compact=!layout.focus && width>=400 && width<700 &&
+        (layout.panels[0].dock!=2 || layout.panels[1].dock!=2);
+    float rw=compact?std::min(260.f,width*.42f):(right>=0?std::min(layout.right,budget-lw):0);
+    if(left>=0) {
+        ImGui::BeginChild("world-left",ImVec2(lw,h),ImGuiChildFlags_Borders); panel(left); ImGui::EndChild();
+        ImGui::SameLine(0,2); world_workspace::Splitter("##left-split",layout.left,1,700,180); ImGui::SameLine(0,2);
+    }
+    float cw=std::max(20.f,width-lw-rw-(left>=0?9.f:0)-((right>=0 || compact)?9.f:0)-spacing);
+    ImGui::BeginChild("wcenter",ImVec2(cw,h),ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    DrawWorld(); ImGui::EndChild();
+    if(compact) {
+        ImGui::SameLine(0,2); ImGui::BeginChild("world-compact",ImVec2(rw,h),ImGuiChildFlags_Borders);
+        if(ImGui::BeginTabBar("compact-tabs")) {
+            for(int i=0;i<2;++i) if(layout.panels[i].dock!=2 && ImGui::BeginTabItem(world_workspace::Name(i))) {
+                panel(i); ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+        ImGui::EndChild();
+    } else if(right>=0) {
+        ImGui::SameLine(0,2); world_workspace::Splitter("##right-split",layout.right,-1,800,220);
+        ImGui::SameLine(0,2); ImGui::BeginChild("world-right",ImVec2(rw,h),ImGuiChildFlags_Borders);
+        panel(right); ImGui::EndChild();
+    }
+    world_workspace::Floating(panel);
     DrawSettings();
     if (!S.world.empty()) PumpWorld();
     static bool toModel = GetEnvironmentVariableW(L"TTPF_TO_MODEL", nullptr, 0) > 0;     // testing aid: on to the Model tab
@@ -2838,6 +2956,11 @@ void Rpf9StatusBar() {
     if (S.files && S.files->busy()) { ImGui::SameLine(); ImGui::TextColored(C_WARN, "  working: %s", S.files->busyWhat().c_str()); }
     if (S.sel >= 0 && S.sel < (int)S.nodes.size()) { ImGui::SameLine(0, 24); ImGui::TextColored(C_DIM, "%s", S.nodes[S.sel].path.c_str()); }
     if (!S.status.empty()) { ImGui::SameLine(0, 24); ImGui::TextColored(C_ACC, "%s", S.status.c_str()); }
+    if(S.inWorld) {
+        ImGui::SameLine(0,20);
+        ImGui::TextColored(C_DIM,"%.0f FPS | %.1f ms | VRAM %.0f MiB | %d loading",
+            ImGui::GetIO().Framerate,1000.f/std::max(1.f,ImGui::GetIO().Framerate),g_card.local/1048576.,S.world.waiting);
+    }
 }
 
 void Rpf9MenuItems() {
@@ -2851,6 +2974,41 @@ void Rpf9MenuItems() {
     if (ImGui::MenuItem("Save texture as PNG...", nullptr, false, !S.texRgba.empty())) SaveTexPng();
 }
 
+// Opt-in rendering benchmark. The camera stays fixed while the same sun
+// rotation method used by viewport input receives continuous deltas.
+bool Rpf9SunBench() {
+    static const wchar_t* path=_wgetenv(L"TTPF_SUN_BENCH");
+    if(!path || !S.inWorld || S.world.empty() || S.worldLoading) return false;
+    static FILE* file=nullptr;
+    static double start=-1, stable=-1, previous=0;
+    static int phase=-1;
+    const double now=ImGui::GetTime();
+    if(S.world.waiting || S.worldInflight) { if(start<0) stable=-1; }
+    else if(stable<0) stable=now;
+    if(start<0) {
+        if(stable<0 || now-stable<5) return false;
+        file=_wfopen(path,L"w");
+        if(!file) return true;
+        fprintf(file,"phase,frame_ms,world_cpu_ms,sky_compute_ms\n");
+        start=now; previous=0;
+    }
+    const double elapsed=now-start;
+    const int current=elapsed<8 ? 0 : elapsed<20 ? 1 : elapsed<25 ? 2 : 3;
+    if(current==3) { fclose(file); file=nullptr; return true; }
+    if(current!=phase) { phase=current; previous=elapsed; }
+    else {
+        fprintf(file,"%s,%.4f,%.4f,%.4f\n",current==0?"idle":current==1?"sun":"recovery",
+            ImGui::GetIO().DeltaTime*1000.,S.world.cpuMs,S.world.timecycle.ms);
+    }
+    if(current==1) {
+        const double dt=std::clamp(elapsed-previous,0.,.1);
+        const double t=elapsed-8, last=t-dt;
+        S.world.timecycle.RotateLight((float)(1.2*(sin(t*2)-sin(last*2))),
+                                      (float)(.45*(sin(t*1.3)-sin(last*1.3))));
+    }
+    previous=elapsed;
+    return false;
+}
 // testing aid (TTPF_LAPSE=<path prefix>): what the loading looks like. A picture 2, 4, 7, 11, 16, 23, 32 and 45 s after the map
 // came, and a line a second in <prefix>log.txt
 std::wstring Rpf9Lapse() {

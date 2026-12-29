@@ -2,7 +2,7 @@
 
 # LeonidaWalker
 
-**World editor development by suvyy** — [Editor guide](docs/WORLD_EDITOR.md) · [Changelog](CHANGELOG.md)
+**World editor development by suvyy** — [Editor guide](docs/WORLD_EDITOR.md) · [Workspace and navigation](docs/WORLD_WORKSPACE.md) · [Changelog](CHANGELOG.md)
 
 **An experimental world and interior authoring toolkit for LeonidaWalker.**
 
@@ -31,7 +31,7 @@ it is not connected to CodeWalker and uses none of its code.
 
 ## Development status
 
-This fork is work in progress through Phase 21. It builds on LeonidaWalker’s native renderer and read-only resource readers.
+This fork is work in progress through Phase 22. It builds on LeonidaWalker’s native renderer and read-only resource readers.
 
 - Project entities, collision editing, undo/redo and project persistence are implemented.
 - Project model import/export, archetypes, rooms, portals and DCC interchange are available for supported static assets.

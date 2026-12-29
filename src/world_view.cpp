@@ -21,6 +21,7 @@
 #include "rt_shadow.h"
 #include "world_index.h"
 #include "collision_gpu.h"
+#include "viewport_navigation.h"
 
 template <class T> static void SafeRelease(void*& p) { if (p) { ((T*)p)->Release(); p = nullptr; } }
 #define REL(T, p) SafeRelease<T>(*(void**)&(p))
@@ -62,7 +63,7 @@ M4 Inverse(const M4& a) {
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.m[i][j] = (float)m[i][j + 4];
     return r;
 }
-const float kFov = 1.0f, kNear = 0.4f, kFar = 40000.0f;
+const float kFov = WorldView::ViewportFov, kNear = 0.4f, kFar = 40000.0f;
 const size_t kModelBudget = (size_t)1536 << 20;
 
 struct CB {
@@ -2834,11 +2835,12 @@ void WorldView::Draw(float w, float h) {
     ImGui::InvisibleButton("##world3d", ImVec2((float)W, (float)H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
     ImGuiIO& io = ImGui::GetIO();
     bool hovered = !cameraLocked && ImGui::IsItemHovered(), active = !cameraLocked && ImGui::IsItemActive();
-    collisionClick = collisionPicking && !orbit && !editorDragging && hovered &&
-        ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) ||
-         (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
+    bool selectPress=!io.WantTextInput && (viewport_navigation::SelectionPressed() ||
+        (viewport_navigation::Get().preset==0 &&
+         ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0]<16));
+    collisionClick = collisionPicking && !orbit && !editorDragging && hovered && selectPress;
     // a right click that did not turn the camera
-    bool pick = !orbit && !editorDragging && !collisionPicking && !interiorTool && hovered && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) || (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
+    bool pick = !orbit && !editorDragging && !collisionPicking && !interiorTool && hovered && selectPress;
     float pickX = (io.MousePos.x - p0.x) / W, pickY = (io.MousePos.y - p0.y) / H;
     if (orbit) {
         if (active && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || io.KeyShift)) {
@@ -2852,26 +2854,127 @@ void WorldView::Draw(float w, float h) {
         if (hovered && io.MouseWheel != 0) orbitDist = std::clamp(orbitDist * powf(0.85f, io.MouseWheel), 0.02f, 5000.0f);
         float d[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
         for (int a = 0; a < 3; a++) cam[a] = target[a] - d[a] * orbitDist;
-    } else if (active && ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-        yaw -= io.MouseDelta.x * 0.004f;
-        pitch = std::clamp(pitch - io.MouseDelta.y * 0.004f, -1.55f, 1.55f);
+    }
+    if(!orbit && !cameraLocked) {
+        using namespace viewport_navigation;
+        auto& prefs=Get(); auto& nav=State();
+        bool keyboard=(hovered || active) && !io.WantTextInput &&
+            (!ImGui::IsAnyItemActive() || active) && !editorDragging && !interiorTool;
+        bool mouse=(hovered || active) && (!ImGui::IsAnyItemActive() || active) &&
+            !editorDragging && !interiorTool && !io.WantTextInput;
+        auto selection=[&]() {
+            if(editSelected>=0) return editSelected;
+            if(hitSel>=0 && (size_t)hitSel<hits.size()) return hits[hitSel].entity;
+            return -1;
+        };
+        auto pivot=[&](bool move) {
+            int id=selection(); if(id<0) return false;
+            auto e=Entity(id);
+            for(int a=0;a<3;++a) nav.pivot[a]=e.center[a];
+            nav.distance=std::clamp(e.radius*2.5f,2.f,5000.f); nav.hasPivot=true;
+            if(move) {
+                float d[]={cosf(pitch)*cosf(yaw),cosf(pitch)*sinf(yaw),sinf(pitch)};
+                for(int a=0;a<3;++a) cam[a]=nav.pivot[a]-d[a]*nav.distance;
+            }
+            return true;
+        };
+        if(keyboard) {
+            if(IsPressed(Focus)) {pivot(true); nav.orbiting=false;}
+            if(IsPressed(Orbit)) {
+                if(nav.orbiting) nav.orbiting=false;
+                else if(pivot(true)) nav.orbiting=true;
+            }
+            if(IsPressed(Walk)) {nav.walking=!nav.walking; nav.orbiting=false;}
+            if(prefs.preset==0) nav.editing=false;
+            else if(IsPressed(ExitEdit)) nav.editing=false;
+            else if(nav.editing) {
+                if(IsPressed(MoveTool)) nav.transform=0;
+                if(IsPressed(RotateTool)) nav.transform=1;
+                if(IsPressed(ScaleTool)) nav.transform=2;
+            } else if(IsPressed(Edit) && selection()>=0) {nav.editing=true; nav.transform=0;}
+        }
+        auto pad=Controller();
+        if(keyboard) {
+            if(pad.pressed & XINPUT_GAMEPAD_Y) {pivot(true); nav.orbiting=false;}
+            if(pad.pressed & XINPUT_GAMEPAD_START) {nav.walking=!nav.walking; nav.orbiting=false;}
+        }
+        float sens=.004f*prefs.sensitivity;
+        int lookKey=prefs.keys[Look];
+        int lightKey=prefs.keys[LightDrag];
+        bool sharedLegacy=prefs.preset==0 && lightKey==lookKey;
+        bool lighting=mouse && IsDown(LightDrag) && (!sharedLegacy || io.KeyAlt) &&
+            (lightKey<MouseBase || ImGui::IsMouseDragging((ImGuiMouseButton)(lightKey-MouseBase),2.f));
+        if(lighting) timecycle.RotateLight(-io.MouseDelta.x*sens,io.MouseDelta.y*sens);
+        if(mouse && !lighting && IsDown(Look) && (lookKey<MouseBase ||
+            ImGui::IsMouseDragging((ImGuiMouseButton)(lookKey-MouseBase), 2.f))) {
+            yaw-=io.MouseDelta.x*sens; pitch=std::clamp(pitch-io.MouseDelta.y*sens,-1.55f,1.55f);
+        }
+        if(keyboard) {
+            yaw-=pad.rx*2.5f*io.DeltaTime*prefs.sensitivity;
+            pitch=std::clamp(pitch+pad.ry*2.5f*io.DeltaTime*prefs.sensitivity,-1.55f,1.55f);
+            if(IsPressed(viewport_navigation::Home)) {Home(); nav.orbiting=false;}
+        }
+        float dir[]={cosf(pitch)*cosf(yaw),cosf(pitch)*sinf(yaw),sinf(pitch)};
+        float right[]={sinf(yaw),-cosf(yaw),0};
+        auto adjustSpeed=[&](float steps) {
+            float next=camera_speed::Adjust(prefs.speed,steps);
+            if(next!=prefs.speed) {
+                prefs.speed=next;
+                nav.speedVisibleUntil=ImGui::GetTime()+1.5;
+                nav.speedSaveAt=ImGui::GetTime()+.5;
+            }
+        };
+        if(keyboard && !nav.editing) {
+            auto repeat=[](int action) {
+                int key=Get().keys[action];
+                return key>=MouseBase ? ImGui::IsMouseClicked((ImGuiMouseButton)(key-MouseBase),true)
+                                      : ImGui::IsKeyPressed((ImGuiKey)key,true);
+            };
+            int steps=(int)repeat(ZoomIn)-(int)repeat(ZoomOut);
+            if(steps) adjustSpeed((float)steps);
+        }
+        if(mouse && IsDown(Pan)) {
+            float up[]={-sinf(pitch)*cosf(yaw),-sinf(pitch)*sinf(yaw),cosf(pitch)};
+            float unit=nav.orbiting?nav.distance*.001f:std::max(1.f,prefs.speed)*.002f;
+            for(int a=0;a<3;++a) {
+                float delta=(right[a]*io.MouseDelta.x+up[a]*io.MouseDelta.y)*unit*sens/.004f;
+                cam[a]+=delta; if(nav.orbiting) nav.pivot[a]+=delta;
+            }
+        }
+        if(mouse && io.MouseWheel!=0) {
+            if(nav.orbiting) nav.distance=std::clamp(nav.distance*powf(.85f,io.MouseWheel),.1f,5000.f);
+            else adjustSpeed(io.MouseWheel);
+        }
+        if(nav.orbiting && nav.hasPivot) {
+            for(int a=0;a<3;++a) cam[a]=nav.pivot[a]-dir[a]*nav.distance;
+        }
+        if(keyboard) {
+            float x=(!nav.editing?(int)IsDown(Forward)-(int)IsDown(Back):0)+pad.y;
+            float y=(!nav.editing?(int)IsDown(Right)-(int)IsDown(Left):0)+pad.x;
+            float z=(!nav.editing?(int)IsDown(Up)-(int)IsDown(Down):0)+pad.vertical;
+            if(prefs.preset==0 && !nav.editing) {
+                x+=ImGui::IsKeyDown(ImGuiKey_UpArrow) && !IsDown(Forward);
+                x-=ImGui::IsKeyDown(ImGuiKey_DownArrow) && !IsDown(Back);
+                y+=ImGui::IsKeyDown(ImGuiKey_RightArrow) && !IsDown(Right);
+                y-=ImGui::IsKeyDown(ImGuiKey_LeftArrow) && !IsDown(Left);
+                if(ImGui::IsKeyDown(ImGuiKey_Space)) z+=1;
+            }
+            if(x || y || z) {
+                nav.orbiting=false;
+                bool fast=IsDown(Fast) || (prefs.keys[Fast]==ImGuiKey_LeftShift && ImGui::IsKeyDown(ImGuiKey_RightShift));
+                bool slow=IsDown(Slow) || (prefs.keys[Slow]==ImGuiKey_LeftCtrl && ImGui::IsKeyDown(ImGuiKey_RightCtrl));
+                float mul=fast||(pad.buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER)?4.f:slow?.25f:1.f;
+                float step=prefs.speed*mul*std::min(io.DeltaTime,.1f);
+                float norm=std::max(1.f,sqrtf(x*x+y*y+z*z)); step/=norm;
+                if(nav.walking) {dir[0]=cosf(yaw); dir[1]=sinf(yaw); dir[2]=0;}
+                for(int a=0;a<3;++a) cam[a]+=(dir[a]*x+right[a]*y+(a==2?z:0))*step;
+            }
+        }
+        if(nav.speedSaveAt && ImGui::GetTime()>=nav.speedSaveAt) {prefs.Save(); nav.speedSaveAt=0;}
+        speed=prefs.speed;
     }
     float f[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
     float rgt[3] = {sinf(yaw), -cosf(yaw), 0};
-    if (!orbit && (hovered || active)) {
-        if (io.MouseWheel != 0) speed = std::clamp(speed * powf(1.25f, io.MouseWheel), 1.0f, 5000.0f);
-        float mul = io.KeyShift ? 4.0f : io.KeyCtrl ? 0.25f : 1.0f, step = speed * mul * io.DeltaTime;
-        auto key = [](ImGuiKey k) { return ImGui::IsKeyDown(k); };
-        for (int a = 0; a < 3; a++) {
-            if (key(ImGuiKey_W) || key(ImGuiKey_UpArrow)) cam[a] += f[a] * step;
-            if (key(ImGuiKey_S) || key(ImGuiKey_DownArrow)) cam[a] -= f[a] * step;
-            if (key(ImGuiKey_D) || key(ImGuiKey_RightArrow)) cam[a] += rgt[a] * step;
-            if (key(ImGuiKey_A) || key(ImGuiKey_LeftArrow)) cam[a] -= rgt[a] * step;
-        }
-        if (key(ImGuiKey_E) || key(ImGuiKey_Space)) cam[2] += step;
-        if (key(ImGuiKey_Q)) cam[2] -= step;
-        if (ImGui::IsKeyPressed(ImGuiKey_H)) Home();
-    }
     frame_++;
 
     // view
@@ -3360,10 +3463,9 @@ void WorldView::Draw(float w, float h) {
         }
     }
     if (pick) {
-        float ty = tanf(kFov / 2), x = (pickX * 2 - 1) * ty * W / H, y = (1 - pickY * 2) * ty;
-        float u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)}, dir[3];
-        for (int a = 0; a < 3; a++) dir[a] = f[a] + rgt[a] * x + u[a] * y;
-        Norm(dir);
+        editor::Viewport viewport(p0.x,p0.y,(float)W,(float)H,kFov,{cam[0],cam[1],cam[2]},yaw,pitch);
+        auto ray=viewport.Ray(p0.x+pickX*W,p0.y+pickY*H);
+        float dir[3]={ray[0],ray[1],ray[2]};
         Pick(dir, inst, gInst.empty() ? nullptr : gInst[0].r, sizeof(Inst));
         SelectEntity(hitSel>=0 ? hits[hitSel].entity : -1, ImGui::GetIO().KeyCtrl);
     }
@@ -4294,6 +4396,17 @@ void WorldView::Draw(float w, float h) {
     if (nvp) ctx->RSSetViewports(1, &oldVp);
     if (oldRtv) oldRtv->Release(); if (oldDsv) oldDsv->Release();
     ImGui::GetWindowDrawList()->AddImage(ImTextureRef((ImTextureID)(intptr_t)srv_), p0, ImVec2(p0.x + W, p0.y + H));
+    const auto& navOverlay=viewport_navigation::State();
+    if(ImGui::GetTime()<navOverlay.speedVisibleUntil) {
+        auto* dl=ImGui::GetWindowDrawList();
+        const float width=190, x=p0.x+16, y=p0.y+H-58;
+        dl->AddRectFilled(ImVec2(x,y),ImVec2(x+width,y+42),IM_COL32(24,28,34,225),5);
+        char label[64]; snprintf(label,sizeof label,"Camera speed  %.1f m/s",viewport_navigation::Get().speed);
+        dl->AddText(ImVec2(x+9,y+5),IM_COL32(225,230,236,255),label);
+        dl->AddRectFilled(ImVec2(x+9,y+28),ImVec2(x+width-9,y+33),IM_COL32(62,68,78,255),2);
+        float fraction=camera_speed::Fraction(viewport_navigation::Get().speed);
+        dl->AddRectFilled(ImVec2(x+9,y+28),ImVec2(x+9+(width-18)*fraction,y+33),IM_COL32(80,157,245,255),2);
+    }
     QueryPerformanceCounter(&q2);
     PERF("rest");
     lastMs = (float)((q2.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
